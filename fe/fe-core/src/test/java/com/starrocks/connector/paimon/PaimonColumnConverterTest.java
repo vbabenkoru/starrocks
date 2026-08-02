@@ -319,4 +319,57 @@ public class PaimonColumnConverterTest {
                 () -> ColumnTypeConverter.toPaimonDataType(AnyElementType.ANY_ELEMENT));
 
     }
+
+    @Test
+    public void testConvertTimestampNtz() {
+        // Paimon TIMESTAMP is timezone-naive (NTZ): fromPaimonType flags it so the BE reader keeps
+        // the wall clock unshifted, while the flag stays invisible to type identity.
+        org.apache.paimon.types.TimestampType paimonType = new org.apache.paimon.types.TimestampType();
+        Type result = ColumnTypeConverter.fromPaimonType(paimonType);
+        Assertions.assertTrue(result instanceof ScalarType);
+        ScalarType scalarType = (ScalarType) result;
+        Assertions.assertTrue(scalarType.isDatetimeNtz());
+        // The flag must NOT change type identity: it still equals a plain DATETIME.
+        Assertions.assertEquals(DateType.DATETIME, result);
+        // The flag must survive clone().
+        Assertions.assertTrue(((ScalarType) scalarType.clone()).isDatetimeNtz());
+        // It must serialize onto TScalarType.datetime_is_ntz for the BE reader.
+        TTypeDesc tTypeDesc = TypeSerializer.toThrift(result);
+        Assertions.assertTrue(tTypeDesc.getTypes().get(0).getScalar_type().isDatetime_is_ntz());
+    }
+
+    @Test
+    public void testConvertTimestampLtz() {
+        // Paimon TIMESTAMP_LTZ is a UTC instant: default behavior, not flagged NTZ.
+        org.apache.paimon.types.LocalZonedTimestampType paimonType =
+                new org.apache.paimon.types.LocalZonedTimestampType();
+        Type result = ColumnTypeConverter.fromPaimonType(paimonType);
+        Assertions.assertTrue(result instanceof ScalarType);
+        Assertions.assertFalse(((ScalarType) result).isDatetimeNtz());
+        Assertions.assertEquals(DateType.DATETIME, result);
+    }
+
+    @Test
+    public void testConvertVariant() {
+        org.apache.paimon.types.VariantType paimonType = new org.apache.paimon.types.VariantType();
+        Type result = ColumnTypeConverter.fromPaimonType(paimonType);
+        Assertions.assertEquals(com.starrocks.type.VariantType.VARIANT, result);
+    }
+
+    @Test
+    public void testConvertArrayOfVariant() {
+        org.apache.paimon.types.ArrayType paimonType =
+                new org.apache.paimon.types.ArrayType(new org.apache.paimon.types.VariantType());
+        Type result = ColumnTypeConverter.fromPaimonType(paimonType);
+        Assertions.assertTrue(result.isArrayType());
+        Assertions.assertTrue(result.containsVariant());
+    }
+
+    @Test
+    public void testConvertMultisetStaysUnknown() {
+        org.apache.paimon.types.MultisetType paimonType =
+                new org.apache.paimon.types.MultisetType(new org.apache.paimon.types.IntType());
+        Type result = ColumnTypeConverter.fromPaimonType(paimonType);
+        Assertions.assertEquals(com.starrocks.type.UnknownType.UNKNOWN_TYPE, result);
+    }
 }
