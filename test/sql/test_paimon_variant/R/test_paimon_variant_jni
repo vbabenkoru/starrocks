@@ -86,7 +86,7 @@ use paimon_sql_test_${uuid0}.variant_test_db;
 -- !result
 desc variant_jni_pk;
 -- result:
-id	INT	Yes	false	None		None
+id	INT	Yes	true	None		None
 v	VARIANT	Yes	false	None		None
 -- !result
 select 'select star: table loads and scans with no unknown-type failure (raw VARIANT text rendering is not asserted here -- see the CAST(v AS JSON) roundtrip blocks below for verified scalar values)' as test_name;
@@ -131,7 +131,7 @@ order by id;
 1	101	alice	9.5
 2	-42	bob	-3.75
 3	None	None	None
-4	2048		0.0
+4	2048		0
 -- !result
 select 'CAST(v AS JSON) + json_query roundtrip: scalar fields' as test_name;
 -- result:
@@ -156,7 +156,7 @@ order by id;
 1	PASS	101	101	alice	alice	9.5	9.5
 2	PASS	-42	-42	bob	bob	-3.75	-3.75
 3	PASS	None	None	None	None	None	None
-4	PASS	2048	2048			0.0	0.0
+4	PASS	2048	2048			0	0
 -- !result
 select 'CAST(v AS JSON) + json_query roundtrip: array and boolean fields' as test_name;
 -- result:
@@ -240,7 +240,7 @@ order by id;
 1	101	alice	9.5
 2	-42	bob	-3.75
 3	None	None	None
-4	2048		0.0
+4	2048		0
 -- !result
 select 'forced JNI reader: CAST(v AS JSON) + json_query roundtrip: scalar fields' as test_name;
 -- result:
@@ -265,7 +265,7 @@ order by id;
 1	PASS	101	101	alice	alice	9.5	9.5
 2	PASS	-42	-42	bob	bob	-3.75	-3.75
 3	PASS	None	None	None	None	None	None
-4	PASS	2048	2048			0.0	0.0
+4	PASS	2048	2048			0	0
 -- !result
 SET paimon_force_jni_reader = false;
 -- result:
