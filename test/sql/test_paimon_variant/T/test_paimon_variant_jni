@@ -1,0 +1,188 @@
+-- name: test_paimon_variant_jni
+
+-- ============================================================================
+-- FIXTURE NOTE — read before editing this file or its R twin.
+--
+-- Unlike the Iceberg variant tests (test/sql/test_iceberg/T/test_iceberg_variant_json),
+-- this suite CANNOT create or seed its own table: StarRocks does not support
+-- writing to Paimon tables (Paimon catalog is read-only from StarRocks), so the
+-- table below must already exist in the shared E2E Paimon warehouse before this
+-- suite runs. It is also NOT scoped by ${uuid0}: because it is a read-only
+-- fixture (never written by this suite), it lives at a fixed, shared warehouse
+-- path so concurrent test runs can all read it safely (only the SQL catalog
+-- object name is uuid-scoped, to avoid name collisions between concurrent runs).
+--
+-- Task 5 / Task 11 (Stage 1 Docker E2E) are responsible for materializing this
+-- fixture with Spark (or the Paimon fork writer) before running this suite, and
+-- for re-deriving the R file from the real query output (this R file's values
+-- are hand-derived from the seed rows below, not executed).
+--
+-- Warehouse : oss://${oss_bucket}/test_paimon_variant_jni/warehouse/
+-- Database  : variant_test_db
+-- Table     : variant_jni_pk  (primary-key table: 'primary-key'='id', 'bucket'='2'
+--             -- PR 2 / JNI merge-on-read read-path scope; plain, unshredded
+--             variant values)
+-- Schema    : id INT, v VARIANT
+--
+-- Conceptually equivalent to (e.g. via spark-sql with the Paimon Spark connector,
+-- against a session catalog pointed at the warehouse path above; Spark 4.x's
+-- PARSE_JSON builds VARIANT values -- adapt to whatever writer the E2E env uses,
+-- the byte-level contract is the (metadata, value) pair, not this exact SQL):
+--
+--   CREATE TABLE variant_test_db.variant_jni_pk (
+--       id INT,
+--       v VARIANT
+--   ) USING paimon
+--   TBLPROPERTIES (
+--       'primary-key' = 'id',
+--       'bucket' = '2'
+--   );
+--
+--   -- batch 1: first write, creates the table's initial (level-0) data file(s)
+--   INSERT INTO variant_test_db.variant_jni_pk VALUES
+--     (1, parse_json('{"active":true,"tags":["red","green","blue"],"user":{"id":101,"name":"alice","score":9.5}}')),
+--     (2, parse_json('{"active":false,"tags":["x","y"],"user":{"id":-42,"name":"bob","score":-3.25}}')),
+--     (3, CAST(NULL AS VARIANT));
+--
+--   -- batch 2: written afterwards, with NO compaction run in between or after.
+--   -- This keeps the id=2 bucket's data spread across two unmerged write
+--   -- batches, so DataSplit.convertToRawFiles() returns empty for that split
+--   -- and PaimonScanNode must route it through the JNI reader's merge-on-read
+--   -- path (this holds even without paimon_force_jni_reader=true; the SET
+--   -- block near the end of this file re-verifies scalar reads with the flag
+--   -- forced on top of that, as an independent code-path check).
+--   INSERT INTO variant_test_db.variant_jni_pk VALUES
+--     (2, parse_json('{"active":true,"tags":["x","y","z"],"user":{"id":-42,"name":"bob","score":-3.75}}')),
+--     (4, parse_json('{"active":true,"tags":[],"user":{"id":2048,"name":"","score":0.0}}'));
+--
+--   -- No `CALL sys.compact(...)` / no compaction job is run before this suite
+--   -- executes. The merged (primary-key, latest-wins) logical state that every
+--   -- query below must observe is:
+--   --   id=1 -> {"active":true,"tags":["red","green","blue"],"user":{"id":101,"name":"alice","score":9.5}}   (batch 1 only, unchanged)
+--   --   id=2 -> {"active":true,"tags":["x","y","z"],"user":{"id":-42,"name":"bob","score":-3.75}}            (batch 2 overwrites batch 1)
+--   --   id=3 -> NULL                                                                                          (batch 1 only, unchanged)
+--   --   id=4 -> {"active":true,"tags":[],"user":{"id":2048,"name":"","score":0.0}}                            (new in batch 2)
+--
+-- Nested ARRAY<VARIANT> (a schema-level column of that type, not a JSON array
+-- inside a single variant value -- this fixture already exercises path access
+-- into JSON arrays via `$.tags[0]`) is intentionally omitted: whether the E2E
+-- writer environment can produce such a column is unverified, and the brief
+-- for this task says not to fake that coverage.
+-- ============================================================================
+
+create external catalog paimon_sql_test_${uuid0}
+PROPERTIES (
+    "type" = "paimon",
+    "paimon.catalog.type" = "filesystem",
+    "paimon.catalog.warehouse" = "oss://${oss_bucket}/test_paimon_variant_jni/warehouse/",
+    "aws.s3.access_key" = "${oss_ak}",
+    "aws.s3.secret_key" = "${oss_sk}",
+    "aws.s3.endpoint" = "${oss_endpoint}"
+);
+
+use paimon_sql_test_${uuid0}.variant_test_db;
+
+desc variant_jni_pk;
+
+select 'select star: table loads and scans with no unknown-type failure (raw VARIANT text rendering is not asserted here -- see the CAST(v AS JSON) roundtrip blocks below for verified scalar values)' as test_name;
+[UC]select * from variant_jni_pk order by id;
+
+select 'variant_query: scalar and array path access' as test_name;
+select
+    id,
+    cast(variant_query(v, '$.user.id') as INT) as user_id,
+    cast(variant_query(v, '$.tags[0]') as STRING) as first_tag
+from variant_jni_pk
+order by id;
+
+select 'get_variant_int / get_variant_string / get_variant_double' as test_name;
+select
+    id,
+    get_variant_int(v, '$.user.id') as user_id_int,
+    get_variant_string(v, '$.user.name') as user_name,
+    get_variant_double(v, '$.user.score') as user_score
+from variant_jni_pk
+order by id;
+
+select 'CAST(v AS JSON) + json_query roundtrip: scalar fields' as test_name;
+select
+    id,
+    case
+        when get_variant_int(v, '$.user.id') <=> cast(json_query(cast(v as json), '$.user.id') as INT)
+         and get_variant_string(v, '$.user.name') <=> cast(json_query(cast(v as json), '$.user.name') as STRING)
+         and get_variant_double(v, '$.user.score') <=> cast(json_query(cast(v as json), '$.user.score') as DOUBLE)
+        then 'PASS' else 'FAIL' end as status,
+    get_variant_int(v, '$.user.id') as v_id,
+    cast(json_query(cast(v as json), '$.user.id') as INT) as j_id,
+    get_variant_string(v, '$.user.name') as v_name,
+    cast(json_query(cast(v as json), '$.user.name') as STRING) as j_name,
+    get_variant_double(v, '$.user.score') as v_score,
+    cast(json_query(cast(v as json), '$.user.score') as DOUBLE) as j_score
+from variant_jni_pk
+order by id;
+
+select 'CAST(v AS JSON) + json_query roundtrip: array and boolean fields' as test_name;
+select
+    id,
+    case
+        when cast(variant_query(v, '$.tags[0]') as STRING) <=> cast(json_query(cast(v as json), '$.tags[0]') as STRING)
+         and cast(variant_query(v, '$.active') as BOOLEAN) <=> cast(json_query(cast(v as json), '$.active') as BOOLEAN)
+        then 'PASS' else 'FAIL' end as status,
+    cast(variant_query(v, '$.tags[0]') as STRING) as v_tag0,
+    cast(json_query(cast(v as json), '$.tags[0]') as STRING) as j_tag0,
+    cast(variant_query(v, '$.active') as BOOLEAN) as v_active,
+    cast(json_query(cast(v as json), '$.active') as BOOLEAN) as j_active
+from variant_jni_pk
+order by id;
+
+select 'NULL variant rows' as test_name;
+select id, v is null as is_null_variant from variant_jni_pk order by id;
+select count(*) as null_variant_count from variant_jni_pk where v is null;
+select count(*) as non_null_variant_count from variant_jni_pk where v is not null;
+
+-- ============================================================================
+-- Force the JNI reader explicitly. The merge-on-read split above already
+-- routes through the JNI reader without this flag (see the fixture note),
+-- so this section is an independent re-check of the same scalar queries with
+-- paimon_force_jni_reader=true, verifying the forced code path (used e.g. for
+-- system tables or append-only splits) produces identical VARIANT results.
+-- ============================================================================
+select 'forced JNI reader: variant_query scalar and array path access' as test_name;
+SET paimon_force_jni_reader = true;
+select
+    id,
+    cast(variant_query(v, '$.user.id') as INT) as user_id,
+    cast(variant_query(v, '$.tags[0]') as STRING) as first_tag
+from variant_jni_pk
+order by id;
+
+select 'forced JNI reader: get_variant_int / get_variant_string / get_variant_double' as test_name;
+select
+    id,
+    get_variant_int(v, '$.user.id') as user_id_int,
+    get_variant_string(v, '$.user.name') as user_name,
+    get_variant_double(v, '$.user.score') as user_score
+from variant_jni_pk
+order by id;
+
+select 'forced JNI reader: CAST(v AS JSON) + json_query roundtrip: scalar fields' as test_name;
+select
+    id,
+    case
+        when get_variant_int(v, '$.user.id') <=> cast(json_query(cast(v as json), '$.user.id') as INT)
+         and get_variant_string(v, '$.user.name') <=> cast(json_query(cast(v as json), '$.user.name') as STRING)
+         and get_variant_double(v, '$.user.score') <=> cast(json_query(cast(v as json), '$.user.score') as DOUBLE)
+        then 'PASS' else 'FAIL' end as status,
+    get_variant_int(v, '$.user.id') as v_id,
+    cast(json_query(cast(v as json), '$.user.id') as INT) as j_id,
+    get_variant_string(v, '$.user.name') as v_name,
+    cast(json_query(cast(v as json), '$.user.name') as STRING) as j_name,
+    get_variant_double(v, '$.user.score') as v_score,
+    cast(json_query(cast(v as json), '$.user.score') as DOUBLE) as j_score
+from variant_jni_pk
+order by id;
+
+SET paimon_force_jni_reader = false;
+
+set catalog default_catalog;
+drop catalog paimon_sql_test_${uuid0};
