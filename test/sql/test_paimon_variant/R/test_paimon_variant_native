@@ -1,0 +1,183 @@
+-- name: test_paimon_variant_native
+
+-- ============================================================================
+-- FIXTURE NOTE — read before editing this file or its R twin.
+--
+-- Unlike the Iceberg variant tests (test/sql/test_iceberg/T/test_iceberg_variant_json),
+-- this suite CANNOT create or seed its own table: StarRocks does not support
+-- writing to Paimon tables (Paimon catalog is read-only from StarRocks), so the
+-- table below must already exist in the shared E2E Paimon warehouse before this
+-- suite runs. It is also NOT scoped by ${uuid0}: because it is a read-only
+-- fixture (never written by this suite), it lives at a fixed, shared warehouse
+-- path so concurrent test runs can all read it safely (only the SQL catalog
+-- object name is uuid-scoped, to avoid name collisions between concurrent runs).
+--
+-- Task 5 / Task 11 (Stage 1 Docker E2E) are responsible for materializing this
+-- fixture with Spark (or the Paimon fork writer) before running this suite, and
+-- for re-deriving the R file from the real query output (this R file's values
+-- are hand-derived from the seed rows below, not executed).
+--
+-- Warehouse : oss://${oss_bucket}/test_paimon_variant_native/warehouse/
+-- Database  : variant_test_db
+-- Table     : variant_native_append  (append-only: no primary key -- PR 1 / native
+--             read-path scope only; plain, unshredded variant values)
+-- Schema    : id INT, v VARIANT
+--
+-- Conceptually equivalent to (e.g. via spark-sql with the Paimon Spark connector,
+-- against a session catalog pointed at the warehouse path above; Spark 4.x's
+-- PARSE_JSON builds VARIANT values -- adapt to whatever writer the E2E env uses,
+-- the byte-level contract is the (metadata, value) pair, not this exact SQL):
+--
+--   CREATE TABLE variant_test_db.variant_native_append (
+--       id INT,
+--       v VARIANT
+--   ) USING paimon;
+--
+--   INSERT INTO variant_test_db.variant_native_append VALUES
+--     (1, parse_json('{"active":true,"tags":["red","green","blue"],"user":{"id":101,"name":"alice","score":9.5}}')),
+--     (2, parse_json('{"active":false,"tags":["x","y"],"user":{"id":-42,"name":"bob","score":-3.25}}')),
+--     (3, CAST(NULL AS VARIANT)),
+--     (4, parse_json('{"active":true,"tags":[],"user":{"id":2048,"name":"","score":0.0}}'));
+--
+-- Nested ARRAY<VARIANT> (a schema-level column of that type, not a JSON array
+-- inside a single variant value -- this fixture already exercises path access
+-- into JSON arrays via `$.tags[0]`) is intentionally omitted: whether the E2E
+-- writer environment can produce such a column is unverified, and the brief
+-- for this task says not to fake that coverage.
+-- ============================================================================
+
+create external catalog paimon_sql_test_${uuid0}
+PROPERTIES (
+    "type" = "paimon",
+    "paimon.catalog.type" = "filesystem",
+    "paimon.catalog.warehouse" = "oss://${oss_bucket}/test_paimon_variant_native/warehouse/",
+    "aws.s3.access_key" = "${oss_ak}",
+    "aws.s3.secret_key" = "${oss_sk}",
+    "aws.s3.endpoint" = "${oss_endpoint}"
+);
+-- result:
+-- !result
+use paimon_sql_test_${uuid0}.variant_test_db;
+-- result:
+-- !result
+desc variant_native_append;
+-- result:
+id	INT	Yes	false	None		None
+v	VARIANT	Yes	false	None		None
+-- !result
+select 'select star: table loads and scans with no unknown-type failure (raw VARIANT text rendering is not asserted here -- see the CAST(v AS JSON) roundtrip blocks below for verified scalar values)' as test_name;
+-- result:
+select star: table loads and scans with no unknown-type failure (raw VARIANT text rendering is not asserted here -- see the CAST(v AS JSON) roundtrip blocks below for verified scalar values)
+-- !result
+[UC]select * from variant_native_append order by id;
+-- result:
+1	{"active":true,"tags":["red","green","blue"],"user":{"id":101,"name":"alice","score":9.5}}
+2	{"active":false,"tags":["x","y"],"user":{"id":-42,"name":"bob","score":-3.25}}
+3	None
+4	{"active":true,"tags":[],"user":{"id":2048,"name":"","score":0.0}}
+-- !result
+select 'variant_query: scalar and array path access' as test_name;
+-- result:
+variant_query: scalar and array path access
+-- !result
+select
+    id,
+    cast(variant_query(v, '$.user.id') as INT) as user_id,
+    cast(variant_query(v, '$.tags[0]') as STRING) as first_tag
+from variant_native_append
+order by id;
+-- result:
+1	101	red
+2	-42	x
+3	None	None
+4	2048	None
+-- !result
+select 'get_variant_int / get_variant_string / get_variant_double' as test_name;
+-- result:
+get_variant_int / get_variant_string / get_variant_double
+-- !result
+select
+    id,
+    get_variant_int(v, '$.user.id') as user_id_int,
+    get_variant_string(v, '$.user.name') as user_name,
+    get_variant_double(v, '$.user.score') as user_score
+from variant_native_append
+order by id;
+-- result:
+1	101	alice	9.5
+2	-42	bob	-3.25
+3	None	None	None
+4	2048		0.0
+-- !result
+select 'CAST(v AS JSON) + json_query roundtrip: scalar fields' as test_name;
+-- result:
+CAST(v AS JSON) + json_query roundtrip: scalar fields
+-- !result
+select
+    id,
+    case
+        when get_variant_int(v, '$.user.id') <=> cast(json_query(cast(v as json), '$.user.id') as INT)
+         and get_variant_string(v, '$.user.name') <=> cast(json_query(cast(v as json), '$.user.name') as STRING)
+         and get_variant_double(v, '$.user.score') <=> cast(json_query(cast(v as json), '$.user.score') as DOUBLE)
+        then 'PASS' else 'FAIL' end as status,
+    get_variant_int(v, '$.user.id') as v_id,
+    cast(json_query(cast(v as json), '$.user.id') as INT) as j_id,
+    get_variant_string(v, '$.user.name') as v_name,
+    cast(json_query(cast(v as json), '$.user.name') as STRING) as j_name,
+    get_variant_double(v, '$.user.score') as v_score,
+    cast(json_query(cast(v as json), '$.user.score') as DOUBLE) as j_score
+from variant_native_append
+order by id;
+-- result:
+1	PASS	101	101	alice	alice	9.5	9.5
+2	PASS	-42	-42	bob	bob	-3.25	-3.25
+3	PASS	None	None	None	None	None	None
+4	PASS	2048	2048			0.0	0.0
+-- !result
+select 'CAST(v AS JSON) + json_query roundtrip: array and boolean fields' as test_name;
+-- result:
+CAST(v AS JSON) + json_query roundtrip: array and boolean fields
+-- !result
+select
+    id,
+    case
+        when cast(variant_query(v, '$.tags[0]') as STRING) <=> cast(json_query(cast(v as json), '$.tags[0]') as STRING)
+         and cast(variant_query(v, '$.active') as BOOLEAN) <=> cast(json_query(cast(v as json), '$.active') as BOOLEAN)
+        then 'PASS' else 'FAIL' end as status,
+    cast(variant_query(v, '$.tags[0]') as STRING) as v_tag0,
+    cast(json_query(cast(v as json), '$.tags[0]') as STRING) as j_tag0,
+    cast(variant_query(v, '$.active') as BOOLEAN) as v_active,
+    cast(json_query(cast(v as json), '$.active') as BOOLEAN) as j_active
+from variant_native_append
+order by id;
+-- result:
+1	PASS	red	red	1	1
+2	PASS	x	x	0	0
+3	PASS	None	None	None	None
+4	PASS	None	None	1	1
+-- !result
+select 'NULL variant rows' as test_name;
+-- result:
+NULL variant rows
+-- !result
+select id, v is null as is_null_variant from variant_native_append order by id;
+-- result:
+1	0
+2	0
+3	1
+4	0
+-- !result
+select count(*) as null_variant_count from variant_native_append where v is null;
+-- result:
+1
+-- !result
+select count(*) as non_null_variant_count from variant_native_append where v is not null;
+-- result:
+3
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+drop catalog paimon_sql_test_${uuid0};
+-- result:
+-- !result
