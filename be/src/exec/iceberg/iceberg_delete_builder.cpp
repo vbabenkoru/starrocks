@@ -17,6 +17,7 @@
 #include <storage/chunk_helper.h>
 
 #include <roaring/roaring64.h>
+#include <zlib.h>
 
 #include "column/vectorized_fwd.h"
 #include "connector/deletion_vector/deletion_bitmap.h"
@@ -124,6 +125,19 @@ Status IcebergDeleteBuilder::parse_deletion_vector_blob(const uint8_t* blob, int
     if (magic_number != kDvMagic) {
         return Status::InternalError(
                 strings::Substitute("Iceberg deletion vector unexpected magic number: $0", magic_number));
+    }
+
+    // The trailing CRC-32 (big-endian, zlib polynomial) covers the magic bytes and the serialized vector.
+    uint32_t expected_crc;
+    memcpy(&expected_crc, blob + content_size - kDvCrcSize, kDvCrcSize);
+    if (LittleEndian::IsLittleEndian()) {
+        expected_crc = BigEndian::ToHost32(expected_crc);
+    }
+    const auto actual_crc = static_cast<uint32_t>(::crc32(
+            0L, blob + kDvLengthSize, static_cast<uInt>(content_size - kDvLengthSize - kDvCrcSize)));
+    if (actual_crc != expected_crc) {
+        return Status::InternalError(strings::Substitute(
+                "Iceberg deletion vector CRC mismatch: expected=$0, actual=$1", expected_crc, actual_crc));
     }
 
     const char* bitmap_ptr = reinterpret_cast<const char*>(blob) + kDvLengthSize + kDvMagicSize;

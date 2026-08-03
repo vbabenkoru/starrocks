@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 #include <roaring/roaring64.h>
+#include <zlib.h>
 
 #include <cstring>
 
@@ -39,7 +40,6 @@ static std::vector<uint8_t> make_dv_blob(const std::vector<uint64_t>& positions)
 
     const uint32_t length = static_cast<uint32_t>(4 + bitmap_size); // magic + bitmap
     const uint32_t magic = 1681511377;                              // bytes {0xD1,0xD3,0x39,0x64}
-    const uint32_t crc = 0;                                         // parser does not verify the CRC
 
     std::vector<uint8_t> blob(4 + 4 + bitmap_size + 4);
     const uint32_t length_be = LittleEndian::IsLittleEndian() ? BigEndian::FromHost32(length) : length;
@@ -47,7 +47,10 @@ static std::vector<uint8_t> make_dv_blob(const std::vector<uint64_t>& positions)
     const uint32_t magic_le = LittleEndian::IsLittleEndian() ? magic : LittleEndian::FromHost32(magic);
     memcpy(blob.data() + 4, &magic_le, 4);
     memcpy(blob.data() + 8, serialized.data(), bitmap_size);
-    memcpy(blob.data() + 8 + bitmap_size, &crc, 4);
+    // Big-endian CRC-32 (zlib polynomial) over the magic bytes and the serialized bitmap.
+    const uint32_t crc = static_cast<uint32_t>(crc32(0L, blob.data() + 4, static_cast<uInt>(4 + bitmap_size)));
+    const uint32_t crc_be = LittleEndian::IsLittleEndian() ? BigEndian::FromHost32(crc) : crc;
+    memcpy(blob.data() + 8 + bitmap_size, &crc_be, 4);
     return blob;
 }
 
@@ -83,6 +86,15 @@ TEST(IcebergDeletionVectorBlobTest, ParseBadMagic) {
 TEST(IcebergDeletionVectorBlobTest, ParseBadLength) {
     std::vector<uint8_t> blob = make_dv_blob({1, 2, 3});
     blob[0] ^= 0xFF;
+    DeletionBitmap bitmap(roaring64_bitmap_create());
+    EXPECT_FALSE(
+            IcebergDeleteBuilder::parse_deletion_vector_blob(blob.data(), static_cast<int64_t>(blob.size()), &bitmap)
+                    .ok());
+}
+
+TEST(IcebergDeletionVectorBlobTest, ParseBadCrc) {
+    std::vector<uint8_t> blob = make_dv_blob({1, 2, 3});
+    blob[blob.size() - 1] ^= 0xFF;
     DeletionBitmap bitmap(roaring64_bitmap_create());
     EXPECT_FALSE(
             IcebergDeleteBuilder::parse_deletion_vector_blob(blob.data(), static_cast<int64_t>(blob.size()), &bitmap)
