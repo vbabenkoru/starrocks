@@ -85,7 +85,7 @@ jobs:
       - name: Verify shared-data BE build
         run: |
           set -euo pipefail
-          rg '^USE_STAROS:BOOL=ON$' be/build_Release/CMakeCache.txt
+          grep -qx 'USE_STAROS:BOOL=ON' be/build_Release/CMakeCache.txt
 
       - name: Reclaim disk space from BE build tree
         run: |
