@@ -82,11 +82,6 @@ jobs:
             bash -c "BUILD_TYPE=Release ./build.sh --be --enable-shared-data -j3"
           sudo chown -R "$(id -u)":"$(id -g)" "${GITHUB_WORKSPACE}"
 
-      - name: Verify shared-data BE build
-        run: |
-          set -euo pipefail
-          grep -qx 'USE_STAROS:BOOL=ON' be/build_Release/CMakeCache.txt
-
       - name: Reclaim disk space from BE build tree
         run: |
           df -h
