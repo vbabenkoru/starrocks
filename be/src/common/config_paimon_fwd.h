@@ -20,6 +20,10 @@
 #include "common/configbase.h"
 
 namespace starrocks::config {
+// The max number of push down values of a single column.
+// if exceed, no conditions will be pushed down for that column.
+CONF_mInt32(max_pushdown_conditions_per_column, "1024");
+
 // Largest gap between two needed Parquet byte ranges that the paimon-cpp reader still merges into one read.
 CONF_mInt64(paimon_native_parquet_cache_hole_size_limit, "1048576");
 

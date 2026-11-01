@@ -52,6 +52,8 @@ private:
     int64_t _max_chunk_size = 4096;
     int64_t _arrow_record_batch_start_idx = 0;
     bool _scanner_eof = false;
+    // Whether this split pushed any runtime-filter-derived predicate into paimon-cpp.
+    bool _runtime_filter_predicate_pushed = false;
 
     std::shared_ptr<paimon::MemoryPool> _memory_pool;
     std::shared_ptr<PaimonFileSystem> _paimon_file_system;

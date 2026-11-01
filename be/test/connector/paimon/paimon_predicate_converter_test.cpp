@@ -16,14 +16,27 @@
 
 #include <gtest/gtest.h>
 #include <paimon/data/decimal.h>
+#include <paimon/predicate/compound_predicate.h>
 #include <paimon/predicate/leaf_predicate.h>
 
+#include <algorithm>
 #include <memory>
 
+#include "column/binary_column.h"
+#include "column/fixed_length_column.h"
+#include "column/global_dict/types.h"
 #include "column/vectorized_fwd.h"
+#include "common/object_pool.h"
+#include "exec_primitive/runtime_filter/runtime_filter_probe.h"
 #include "exprs/column_ref.h"
+#include "exprs/expr_context.h"
+#include "exprs/in_const_predicate.hpp"
 #include "exprs/literal.h"
+#include "gen_cpp/RuntimeFilter_types.h"
 #include "runtime/descriptors.h"
+#include "runtime/runtime_filter.h"
+#include "runtime/runtime_state.h"
+#include "testutil/exprs_test_helper.h"
 #include "types/date_value.h"
 #include "types/logical_type.h"
 
@@ -393,6 +406,184 @@ TEST(PaimonPredicateConverterTest, SkipsDatetimePredicate) {
     predicate.add_child(&ts_literal);
     std::vector<Expr*> conjuncts{&predicate};
     EXPECT_EQ(nullptr, converter.convert(&conjuncts));
+}
+
+class PaimonRuntimeFilterConverterTest : public ::testing::Test {
+protected:
+    template <LogicalType LT>
+    RuntimeFilterProbeDescriptor* make_probe_descriptor(SlotId slot_id, int32_t filter_id) {
+        TRuntimeFilterDescription desc;
+        desc.__set_filter_id(filter_id);
+        desc.__set_has_remote_targets(false);
+        desc.__set_build_plan_node_id(_node_id);
+        desc.__set_build_join_mode(TRuntimeFilterBuildJoinMode::BROADCAST);
+        desc.__set_filter_type(TRuntimeFilterBuildType::JOIN_FILTER);
+        desc.__isset.plan_node_id_to_target_expr = true;
+        desc.plan_node_id_to_target_expr.emplace(_node_id,
+                                                 ExprsTestHelper::create_column_ref_t_expr<LT>(slot_id, true));
+        auto* probe = _pool.add(new RuntimeFilterProbeDescriptor());
+        CHECK(probe->init(&_pool, desc, _node_id, &_state).ok());
+        return probe;
+    }
+
+    template <LogicalType LT>
+    ExprContext* make_runtime_in_filter(SlotId slot_id, const ColumnPtr& values) {
+        auto* probe = _pool.add(new ColumnRef(TypeDescriptor(LT), slot_id));
+        VectorizedInConstPredicateBuilder builder(&_state, &_pool, probe);
+        builder.use_as_join_runtime_filter();
+        CHECK(builder.create().ok());
+        builder.add_values(values, 0);
+        return builder.get_in_const_predicate();
+    }
+
+    static std::shared_ptr<paimon::CompoundPredicate> as_compound(const std::shared_ptr<paimon::Predicate>& p) {
+        return std::dynamic_pointer_cast<paimon::CompoundPredicate>(p);
+    }
+
+    ObjectPool _pool;
+    RuntimeState _state;
+    RuntimeFilterProbeCollector _collector;
+    std::unordered_map<SlotId, std::vector<ExprContext*>> _conjuncts_by_slot;
+    TPlanNodeId _node_id = 0;
+};
+
+TEST_F(PaimonRuntimeFilterConverterTest, MinMaxFilterBecomesClosedRange) {
+    SlotDescriptor id_slot(1, "id", TypeDescriptor(TYPE_INT));
+    PaimonPredicateConverter converter({&id_slot});
+    ComposedRuntimeBloomFilter<TYPE_INT> rf;
+    rf.insert(10);
+    rf.insert(20);
+    auto* probe = make_probe_descriptor<TYPE_INT>(id_slot.id(), 1);
+    probe->set_runtime_filter(&rf);
+    _collector.add_descriptor(probe);
+
+    auto compound = as_compound(converter.convert_runtime_filters(&_collector, _conjuncts_by_slot, nullptr, 1024));
+    ASSERT_NE(nullptr, compound);
+    EXPECT_EQ(paimon::Function::Type::AND, compound->GetFunction().GetType());
+    ASSERT_EQ(2, compound->Children().size());
+    auto lower = as_leaf_predicate(compound->Children()[0]);
+    auto upper = as_leaf_predicate(compound->Children()[1]);
+    ASSERT_NE(nullptr, lower);
+    ASSERT_NE(nullptr, upper);
+    EXPECT_EQ("id", lower->FieldName());
+    EXPECT_EQ(paimon::Function::Type::GREATER_OR_EQUAL, lower->GetFunction().GetType());
+    EXPECT_EQ(10, lower->Literals()[0].GetValue<int32_t>());
+    EXPECT_EQ(paimon::Function::Type::LESS_OR_EQUAL, upper->GetFunction().GetType());
+    EXPECT_EQ(20, upper->Literals()[0].GetValue<int32_t>());
+}
+
+TEST_F(PaimonRuntimeFilterConverterTest, StringMinMaxKeepsRawBytes) {
+    SlotDescriptor name_slot(2, "name", TypeDescriptor(TYPE_VARCHAR));
+    PaimonPredicateConverter converter({&name_slot});
+    ComposedRuntimeBloomFilter<TYPE_VARCHAR> rf;
+    const std::string low("b\xc3\xa9");
+    const std::string high("d");
+    rf.insert(Slice(low));
+    rf.insert(Slice(high));
+    auto* probe = make_probe_descriptor<TYPE_VARCHAR>(name_slot.id(), 1);
+    probe->set_runtime_filter(&rf);
+    _collector.add_descriptor(probe);
+
+    auto compound = as_compound(converter.convert_runtime_filters(&_collector, _conjuncts_by_slot, nullptr, 1024));
+    ASSERT_NE(nullptr, compound);
+    ASSERT_EQ(2, compound->Children().size());
+    EXPECT_EQ(low, as_leaf_predicate(compound->Children()[0])->Literals()[0].GetValue<std::string>());
+    EXPECT_EQ(high, as_leaf_predicate(compound->Children()[1])->Literals()[0].GetValue<std::string>());
+}
+
+TEST_F(PaimonRuntimeFilterConverterTest, SkipsFilterThatAcceptsNulls) {
+    SlotDescriptor id_slot(1, "id", TypeDescriptor(TYPE_INT));
+    PaimonPredicateConverter converter({&id_slot});
+    ComposedRuntimeBloomFilter<TYPE_INT> rf;
+    rf.insert(10);
+    rf.insert_null();
+    auto* probe = make_probe_descriptor<TYPE_INT>(id_slot.id(), 1);
+    probe->set_runtime_filter(&rf);
+    _collector.add_descriptor(probe);
+
+    EXPECT_EQ(nullptr, converter.convert_runtime_filters(&_collector, _conjuncts_by_slot, nullptr, 1024));
+}
+
+TEST_F(PaimonRuntimeFilterConverterTest, SkipsFilterNotYetArrived) {
+    SlotDescriptor id_slot(1, "id", TypeDescriptor(TYPE_INT));
+    PaimonPredicateConverter converter({&id_slot});
+    _collector.add_descriptor(make_probe_descriptor<TYPE_INT>(id_slot.id(), 1));
+
+    EXPECT_EQ(nullptr, converter.convert_runtime_filters(&_collector, _conjuncts_by_slot, nullptr, 1024));
+}
+
+TEST_F(PaimonRuntimeFilterConverterTest, SkipsFilterWhoseTypeDiffersFromSlot) {
+    // e.g. a filter over global-dict codes probing a string column
+    SlotDescriptor name_slot(2, "name", TypeDescriptor(TYPE_VARCHAR));
+    PaimonPredicateConverter converter({&name_slot});
+    ComposedRuntimeBloomFilter<TYPE_INT> rf;
+    rf.insert(1);
+    rf.insert(2);
+    auto* probe = make_probe_descriptor<TYPE_INT>(name_slot.id(), 1);
+    probe->set_runtime_filter(&rf);
+    _collector.add_descriptor(probe);
+
+    EXPECT_EQ(nullptr, converter.convert_runtime_filters(&_collector, _conjuncts_by_slot, nullptr, 1024));
+}
+
+TEST_F(PaimonRuntimeFilterConverterTest, SkipsGlobalDictSlot) {
+    SlotDescriptor name_slot(2, "name", TypeDescriptor(TYPE_VARCHAR));
+    PaimonPredicateConverter converter({&name_slot});
+    ComposedRuntimeBloomFilter<TYPE_VARCHAR> rf;
+    const std::string value("a");
+    rf.insert(Slice(value));
+    auto* probe = make_probe_descriptor<TYPE_VARCHAR>(name_slot.id(), 1);
+    probe->set_runtime_filter(&rf);
+    _collector.add_descriptor(probe);
+    ColumnIdToGlobalDictMap dicts;
+    dicts.emplace(name_slot.id(), nullptr);
+
+    EXPECT_EQ(nullptr, converter.convert_runtime_filters(&_collector, _conjuncts_by_slot, &dicts, 1024));
+}
+
+TEST_F(PaimonRuntimeFilterConverterTest, RuntimeInFilterBecomesIn) {
+    SlotDescriptor id_slot(1, "id", TypeDescriptor(TYPE_BIGINT));
+    PaimonPredicateConverter converter({&id_slot});
+    auto values = Int64Column::create();
+    values->append(7);
+    values->append(9);
+    _conjuncts_by_slot[id_slot.id()].push_back(make_runtime_in_filter<TYPE_BIGINT>(id_slot.id(), std::move(values)));
+
+    auto leaf = as_leaf_predicate(converter.convert_runtime_filters(nullptr, _conjuncts_by_slot, nullptr, 1024));
+    ASSERT_NE(nullptr, leaf);
+    EXPECT_EQ(paimon::Function::Type::IN, leaf->GetFunction().GetType());
+    std::vector<int64_t> got;
+    for (const auto& literal : leaf->Literals()) {
+        got.push_back(literal.GetValue<int64_t>());
+    }
+    std::sort(got.begin(), got.end());
+    EXPECT_EQ((std::vector<int64_t>{7, 9}), got);
+}
+
+TEST_F(PaimonRuntimeFilterConverterTest, SkipsRuntimeInFilterAboveLimit) {
+    SlotDescriptor id_slot(1, "id", TypeDescriptor(TYPE_BIGINT));
+    PaimonPredicateConverter converter({&id_slot});
+    auto values = Int64Column::create();
+    values->append(1);
+    values->append(2);
+    values->append(3);
+    _conjuncts_by_slot[id_slot.id()].push_back(make_runtime_in_filter<TYPE_BIGINT>(id_slot.id(), std::move(values)));
+
+    EXPECT_EQ(nullptr, converter.convert_runtime_filters(nullptr, _conjuncts_by_slot, nullptr, 2));
+}
+
+TEST_F(PaimonRuntimeFilterConverterTest, IgnoresStaticInList) {
+    // Static IN lists carry their values as literal children and are converted by convert().
+    SlotDescriptor tinyint_slot(8, "tinyint_col", TypeDescriptor(TYPE_TINYINT));
+    PaimonPredicateConverter converter({&tinyint_slot});
+    TestExpr predicate(create_in_predicate_node(TPrimitiveType::TINYINT));
+    ColumnRef tinyint_ref(TypeDescriptor(TYPE_TINYINT), tinyint_slot.id());
+    VectorizedLiteral literal(create_tinyint_literal_node(1));
+    predicate.add_child(&tinyint_ref);
+    predicate.add_child(&literal);
+    _conjuncts_by_slot[tinyint_slot.id()].push_back(_pool.add(new ExprContext(&predicate)));
+
+    EXPECT_EQ(nullptr, converter.convert_runtime_filters(nullptr, _conjuncts_by_slot, nullptr, 1024));
 }
 
 } // namespace starrocks

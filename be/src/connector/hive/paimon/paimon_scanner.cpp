@@ -43,6 +43,16 @@ namespace starrocks {
 namespace {
 
 constexpr int64_t kPaimonReadBatchSize = 10000;
+
+// Same limit HashJoiner applies when it builds a runtime in-filter: the session value when set,
+// otherwise the BE config.
+size_t max_runtime_in_filter_values(const RuntimeState* runtime_state) {
+    const auto& options = runtime_state->query_options();
+    if (options.__isset.max_pushdown_conditions_per_column && options.max_pushdown_conditions_per_column > 0) {
+        return options.max_pushdown_conditions_per_column;
+    }
+    return config::max_pushdown_conditions_per_column;
+}
 // 0 leaves the process-wide Arrow CPU pool alone; paimon-cpp's default of 3 caps every reader in the BE.
 constexpr int32_t kPaimonParquetExecutorThreadCount = 0;
 constexpr bool kPaimonEnableMultiThreadRowToBatch = true;
@@ -155,11 +165,31 @@ Status PaimonScanner::do_open(RuntimeState* runtime_state) {
             conjuncts.emplace_back(conjunct_context->root());
         }
     }
-    if (!conjuncts.empty()) {
+    {
         PaimonPredicateConverter converter(_scanner_ctx->tuple_desc->slots());
-        auto predicate = converter.convert(&conjuncts);
-        if (predicate != nullptr) {
-            context_builder.SetPredicate(predicate);
+        std::vector<std::shared_ptr<paimon::Predicate>> predicates;
+        if (!conjuncts.empty()) {
+            if (auto predicate = converter.convert(&conjuncts); predicate != nullptr) {
+                predicates.push_back(std::move(predicate));
+            }
+        }
+        // do_open() runs per split at IO-task time, so join runtime filters that arrived while
+        // earlier splits were scheduled are visible here and can drive file and row-group pruning.
+        if (auto predicate = converter.convert_runtime_filters(
+                    _scanner_ctx->runtime_filter_collector, _scanner_ctx->format_scan_context.conjunct_ctxs_by_slot,
+                    _scanner_ctx->format_scan_context.global_dictmaps, max_runtime_in_filter_values(runtime_state));
+            predicate != nullptr) {
+            _runtime_filter_predicate_pushed = true;
+            predicates.push_back(std::move(predicate));
+        }
+        if (predicates.size() == 1) {
+            context_builder.SetPredicate(predicates[0]);
+        } else if (predicates.size() > 1) {
+            if (auto combined = paimon::PredicateBuilder::And(predicates); combined.ok()) {
+                context_builder.SetPredicate(combined.value());
+            } else {
+                context_builder.SetPredicate(predicates[0]);
+            }
         }
     }
 
@@ -299,6 +329,10 @@ int64_t PaimonScanner::estimated_mem_usage() const {
 
 void PaimonScanner::do_update_counter(HdfsScannerProfile* profile) {
     RuntimeProfile* runtime_profile = profile->runtime_profile;
+    if (_runtime_filter_predicate_pushed) {
+        auto* counter = ADD_COUNTER(runtime_profile, "PaimonRuntimeFilterPushdownSplits", TUnit::UNIT);
+        COUNTER_UPDATE(counter, 1);
+    }
     auto metrics = _reader != nullptr ? _reader->GetReaderMetrics() : nullptr;
     if (metrics != nullptr) {
         const std::string paimon_section = "PaimonNativeReader";

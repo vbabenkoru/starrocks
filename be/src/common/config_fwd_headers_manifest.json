@@ -1057,6 +1057,7 @@
     {
       "path": "be/src/common/config_paimon_fwd.h",
       "configs": [
+        "max_pushdown_conditions_per_column",
         "paimon_native_parquet_cache_hole_size_limit"
       ]
     }
