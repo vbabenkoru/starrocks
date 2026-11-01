@@ -1,0 +1,66 @@
+name: paimon-cpp BE unit tests (amd64)
+
+# Fork-only CI glue. Do NOT let this file land on any upstream StarRocks PR
+# branch: it builds and runs the paimon_cpp_test BE unit-test binary for a
+# chosen branch of this fork, because BE builds are impractical locally.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to test
+        required: true
+      gtest_filter:
+        description: gtest filter
+        required: false
+        default: "*"
+
+concurrency:
+  group: paimon-cpp-ut-${{ inputs.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DEV_ENV_IMAGE: starrocks/dev-env-ubuntu:latest
+
+jobs:
+  paimon-cpp-ut:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /opt/az /usr/local/share/boost \
+            "$AGENT_TOOLSDIRECTORY"
+          docker system prune -af --volumes || true
+          df -h
+
+      - name: Checkout ${{ inputs.ref }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: Pull dev-env image
+        run: docker pull "${DEV_ENV_IMAGE}"
+
+      # Release with -j3: the runner has 16GB and the largest BE TUs need 4-5GB each.
+      - name: Build and run paimon_cpp_test
+        run: |
+          set -o pipefail
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/root/starrocks" \
+            -w /root/starrocks \
+            "${DEV_ENV_IMAGE}" \
+            bash -c "ls -d \"\${STARROCKS_THIRDPARTY:-/var/local/thirdparty}\"/installed/paimon-cpp && \
+                     BUILD_TYPE=Release ./run-be-ut.sh --without-java-ext -j3 \
+                       --build-target paimon_cpp_test --module paimon_cpp_test \
+                       --gtest_filter '${{ inputs.gtest_filter }}'" 2>&1 | tee ut.log
+
+      - name: Check results
+        run: |
+          grep -E '^\[==========\]|^\[  PASSED  \]|^\[  FAILED  \]' ut.log || true
+          if grep -q '^\[  FAILED  \]' ut.log; then exit 1; fi
+          grep -q '^\[  PASSED  \]' ut.log
